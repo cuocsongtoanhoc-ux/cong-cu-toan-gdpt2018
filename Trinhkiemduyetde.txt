@@ -1,0 +1,616 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Upload, FileImage, AlertCircle, CheckCircle2, Loader2, RefreshCw, GraduationCap, FileWarning, X, Plus, FileText, FileDown, Table, ShieldCheck, Eye } from 'lucide-react';
+
+// API Key sẽ được môi trường tự động cấp phát
+const apiKey = "";
+
+// Component hiển thị nội dung có MathJax và In đậm
+const FormattedRenderer = ({ content }) => {
+  const formatBold = (text) => {
+    const parts = text.split(/(\*\*.*?\*\*)/g);
+    return parts.map((part, index) => {
+      if (part.startsWith('**') && part.endsWith('**')) {
+        return <strong key={index} className="font-bold text-gray-900">{part.slice(2, -2)}</strong>;
+      }
+      return part;
+    });
+  };
+
+  const lines = content.split('\n');
+
+  return (
+    <div className="text-gray-800 leading-relaxed font-serif mathjax-content space-y-1">
+      {lines.map((line, index) => (
+        <div key={index} className={line.includes('CẢNH BÁO') || line.includes('CHƯA RÕ ĐỀ') ? 'text-red-600 font-bold bg-red-50 p-2 rounded border-l-4 border-red-500' : ''}>
+          {formatBold(line)}
+        </div>
+      ))}
+    </div>
+  );
+};
+
+export default function App() {
+  const [filesData, setFilesData] = useState([]); 
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisResult, setAnalysisResult] = useState(null);
+  const [error, setError] = useState('');
+  const fileInputRef = useRef(null);
+
+  // Setup MathJax
+  useEffect(() => {
+    window.MathJax = {
+      tex: {
+        inlineMath: [['$', '$'], ['\\(', '\\)']],
+        displayMath: [['$$', '$$'], ['\\[', '\\]']]
+      },
+      startup: { typeset: false }
+    };
+
+    const script = document.createElement('script');
+    script.src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js";
+    script.async = true;
+    document.head.appendChild(script);
+
+    return () => {
+      if (document.head.contains(script)) {
+        document.head.removeChild(script);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (analysisResult && window.MathJax && window.MathJax.typesetPromise) {
+      setTimeout(() => {
+        window.MathJax.typesetPromise();
+      }, 100);
+    }
+  }, [analysisResult]);
+
+  const readFileAsBase64 = (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64String = reader.result.split(',')[1];
+        resolve(base64String);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleFileUpload = async (event) => {
+    const selectedFiles = Array.from(event.target.files);
+    if (selectedFiles.length === 0) return;
+
+    setError('');
+    setAnalysisResult(null);
+
+    const newFilesData = [];
+    const invalidFiles = [];
+
+    for (let file of selectedFiles) {
+      const isValidType = file.type.startsWith('image/') || file.type === 'application/pdf';
+      if (!isValidType) {
+        invalidFiles.push(file.name);
+        continue;
+      }
+
+      try {
+        const base64 = await readFileAsBase64(file);
+        newFilesData.push({
+          id: Math.random().toString(36).substring(7),
+          name: file.name,
+          type: file.type,
+          base64: base64,
+          previewUrl: URL.createObjectURL(file)
+        });
+      } catch (err) {
+        console.error("Lỗi đọc file:", err);
+      }
+    }
+
+    if (invalidFiles.length > 0) {
+      setError(`Bỏ qua các file không hợp lệ: ${invalidFiles.join(', ')}`);
+    }
+
+    setFilesData(prev => [...prev, ...newFilesData]);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const removeFile = (idToRemove) => {
+    setFilesData(prev => prev.filter(f => f.id !== idToRemove));
+  };
+
+  const fetchWithRetry = async (url, options, maxRetries = 5) => {
+    let retries = 0;
+    while (retries < maxRetries) {
+      try {
+        const response = await fetch(url, options);
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        return await response.json();
+      } catch (e) {
+        retries++;
+        if (retries >= maxRetries) throw e;
+        const delay = Math.pow(2, retries - 1) * 1000;
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  };
+
+  const analyzeTestPaper = async () => {
+    if (filesData.length === 0) {
+      setError('Vui lòng tải lên ít nhất 1 file đề bài trước khi phân tích.');
+      return;
+    }
+
+    setIsAnalyzing(true);
+    setError('');
+    setAnalysisResult(null);
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+      
+      // PROMPT ĐÃ THÊM BƯỚC 0 - TỪ CHỐI ĐOÁN MÒ VÀ HỎI LẠI
+      const prompt = `
+Bạn là một GIÁO VIÊN TOÁN THPT GIỎI, VÔ CÙNG CẨN THẬN VÀ NGHIÊM KHẮC tại Việt Nam.
+Tôi đang gửi cho bạn một đề thi gồm ${filesData.length} trang/hình ảnh.
+
+Nhiệm vụ của bạn là giải và phản biện đề thi. Sự CHÍNH XÁC LÀ ƯU TIÊN SỐ 1. Tuyệt đối không được tính toán dựa trên sự đoán mò.
+
+QUY TRÌNH THỰC HIỆN BẮT BUỘC (CHAIN OF THOUGHT & SELF-CORRECTION):
+BƯỚC 0 - KIỂM TRA ĐỘ TƯỜNG MINH CỦA ĐỀ: Đọc thật chậm từng chữ, từng số. NẾU ảnh bị mờ, khuất chữ, dấu bị nhòe (không chắc là + hay -, 3 hay 8), TUYỆT ĐỐI KHÔNG ĐOÁN MÒ. Dừng giải câu đó ngay lập tức và ghi vào 'warning': "CHƯA RÕ ĐỀ BÀI: [Nêu chi tiết chỗ bị mờ/khuất]. Thầy vui lòng kiểm tra/chụp lại phần này để em giải chính xác nhé!".
+BƯỚC 1 - ĐỌC KỸ ĐỀ: Nhìn thật kỹ từng con số, dấu, từng điều kiện của biến số. Tránh việc đọc nhầm dẫn đến giải một mạch nhưng kết quả sai vô ích.
+BƯỚC 2 - TÌM ĐKXĐ: Với mọi bài toán, luôn bắt đầu bằng việc tìm Tập Xác Định / Điều Kiện (căn thức, mẫu số, logarit...).
+BƯỚC 3 - GIẢI CHẬM: Giải chi tiết từng bước biến đổi đại số. TUYỆT ĐỐI KHÔNG tính nhẩm, không nhảy bước.
+BƯỚC 4 - KIỂM TRA CHÉO (Self-Correction): Tự hỏi lại bản thân: "Kết quả này đã thỏa mãn ĐKXĐ chưa? Các nghiệm ngoại lai đã bị loại chưa? Mình có nhìn nhầm đề ngay từ đầu không?". Thử thay số vào để thử lại nếu cần.
+BƯỚC 5 - CHỐT ĐÁP ÁN: Chỉ đưa ra đáp án sau khi đã qua bước 4.
+
+YÊU CẦU BẮT BUỘC:
+1. TUYỆT ĐỐI chỉ sử dụng kiến thức SGK THPT hiện hành của Việt Nam. KHÔNG dùng kiến thức bậc Đại học.
+2. Nếu là môn Toán, phải dùng LaTeX cho MỌI công thức (ví dụ: $\\frac{1}{2}$).
+3. CẢNH BÁO MẠNH: Nếu giải xong thấy không khớp đáp án A,B,C,D nào, hoặc dữ kiện vô lý, hãy điền ngay lỗi vào trường 'warning' để giáo viên biết đề sai.
+      `;
+
+      const fileParts = filesData.map(file => ({
+        inlineData: {
+          mimeType: file.type,
+          data: file.base64
+        }
+      }));
+
+      const payload = {
+        contents: [{ 
+          role: "user", 
+          parts: [
+            { text: prompt },
+            ...fileParts
+          ] 
+        }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              detected_subject: { type: "STRING", description: "Môn học (VD: Toán học)" },
+              detected_grade: { type: "STRING", description: "Cấp học (VD: THPT)" },
+              overall_evaluation: { type: "STRING", description: "Nhận xét tổng quan và tư vấn chuyên môn" },
+              questions: {
+                type: "ARRAY",
+                items: {
+                  type: "OBJECT",
+                  properties: {
+                    question_number: { type: "STRING", description: "Số thứ tự câu (VD: Câu 1)" },
+                    solution_details: { type: "STRING", description: "Lời giải chi tiết từng bước. Nếu đề mờ, ghi rõ không thể giải do thiếu dữ kiện." },
+                    final_answer: { type: "STRING", description: "Đáp án cuối cùng chốt lại. Điền 'Không xác định' nếu đề mờ." },
+                    warning: { type: "STRING", description: "Cảnh báo sai sót/nhiễu. Ghi rõ 'CHƯA RÕ ĐỀ BÀI...' nếu bị mờ." }
+                  }
+                }
+              }
+            }
+          }
+        }
+      };
+
+      const data = await fetchWithRetry(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const generatedText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (generatedText) {
+        try {
+          const parsedResult = JSON.parse(generatedText);
+          setAnalysisResult(parsedResult);
+        } catch (e) {
+          console.error("Lỗi parse JSON:", e, generatedText);
+          setError('Định dạng dữ liệu trả về từ AI không hợp lệ do quá trình xử lý phức tạp. Vui lòng thử lại.');
+        }
+      } else {
+        setError('Không nhận được phản hồi từ hệ thống. Vui lòng thử lại.');
+      }
+
+    } catch (err) {
+      console.error(err);
+      if (err.message.includes('401') || err.message.includes('403')) {
+        setError('Lỗi xác thực. Vui lòng tải lại (refresh) trang web.');
+      } else {
+        setError('Có lỗi xảy ra. Quá trình kiểm tra chéo (Double-check) có thể làm AI mất nhiều thời gian hơn bình thường.');
+      }
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const clearAll = () => {
+    setFilesData([]);
+    setAnalysisResult(null);
+    setError('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const exportToWord = () => {
+    if (!analysisResult) return;
+
+    const header = "<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'><head><meta charset='utf-8'><title>Báo cáo</title><style>body { font-family: 'Times New Roman', serif; }</style></head><body>";
+    const footer = "</body></html>";
+
+    let html = `<h1 style="text-align: center; color: #1e3a8a;">BÁO CÁO KIỂM DUYỆT ĐỀ THI (CHẾ ĐỘ NGHIÊM KHẮC)</h1>`;
+    html += `<h3 style="text-align: center;">Môn: ${analysisResult.detected_subject} - Cấp học: ${analysisResult.detected_grade}</h3>`;
+    html += `<p style="text-align: center;"><em>Tài liệu gồm: ${filesData.length} trang</em></p><hr/>`;
+    
+    html += `<h2 style="color: #047857;">I. Đánh Giá Tổng Quan & Phản Biện Chuyên Môn</h2>`;
+    html += `<p style="background-color: #f0fdf4; padding: 15px; border-left: 4px solid #10b981;">${analysisResult.overall_evaluation.replace(/\n/g, '<br>')}</p>`;
+
+    html += `<h2 style="color: #047857;">II. Bảng Tổng Hợp Kết Quả & Cảnh Báo</h2>`;
+    html += `<table border="1" style="border-collapse: collapse; width: 100%; text-align: left;">`;
+    html += `<tr style="background-color: #f3f4f6;">
+                <th style="padding: 8px; width: 15%;">Câu số</th>
+                <th style="padding: 8px; width: 25%;">Đáp án</th>
+                <th style="padding: 8px; width: 60%;">Phản biện / Cảnh báo</th>
+             </tr>`;
+    
+    analysisResult.questions.forEach(item => {
+      const isWarning = item.warning && item.warning.trim() !== "";
+      const isUnclear = item.warning && item.warning.includes('CHƯA RÕ');
+      
+      let warningStyle = "color: #4b5563;";
+      if (isUnclear) warningStyle = "color: #ea580c; font-weight: bold; background-color: #fff7ed;";
+      else if (isWarning) warningStyle = "color: #b91c1c; font-weight: bold; background-color: #fef2f2;";
+
+      html += `<tr>`;
+      html += `<td style="padding: 8px; font-weight: bold;">${item.question_number}</td>`;
+      html += `<td style="padding: 8px;"><strong>${item.final_answer}</strong></td>`;
+      html += `<td style="padding: 8px; ${warningStyle}">${item.warning || "Đã kiểm tra, không có sai sót."}</td>`;
+      html += `</tr>`;
+    });
+    html += `</table>`;
+
+    html += `<h2 style="color: #047857;">III. Lời Giải & Hướng Dẫn Chi Tiết</h2>`;
+    analysisResult.questions.forEach(item => {
+      const isWarning = item.warning && item.warning.trim() !== "";
+      const isUnclear = item.warning && item.warning.includes('CHƯA RÕ');
+      
+      let warningText = "";
+      if (isUnclear) warningText = " <span style='color: #ea580c;'>(CẦN XÁC MINH LẠI ĐỀ)</span>";
+      else if (isWarning) warningText = " <span style='color: #b91c1c;'>(CÓ CẢNH BÁO LỖI)</span>";
+
+      html += `<h3>${item.question_number}${warningText}</h3>`;
+      const content = item.solution_details.replace(/\n/g, '<br>');
+      html += `<p>${content}</p>`;
+    });
+
+    const sourceHTML = header + html + footer;
+    const blob = new Blob(['\ufeff', sourceHTML], { type: 'application/msword' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Kiem_Duyet_Nghiem_Khac_${analysisResult.detected_subject}_${filesData.length}_trang.doc`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 p-4 md:p-8 font-sans">
+      <div className="max-w-7xl mx-auto space-y-6">
+        
+        <header className="bg-white rounded-2xl shadow-sm p-6 flex flex-col md:flex-row items-start md:items-center justify-between border border-gray-100 gap-4">
+          <div className="flex items-center space-x-4">
+            <div className="bg-emerald-100 p-3 rounded-xl relative">
+              <GraduationCap className="w-8 h-8 text-emerald-600" />
+              <div className="absolute -top-2 -right-2 bg-red-500 rounded-full p-1 border-2 border-white">
+                 <Eye className="w-3 h-3 text-white" />
+              </div>
+            </div>
+            <div>
+              <h1 className="text-2xl font-bold text-gray-800 flex items-center flex-wrap gap-2">
+                Trợ lý Kiểm Duyệt Đề Toán
+                <span className="text-sm font-normal bg-red-100 text-red-700 px-2 py-0.5 rounded border border-red-200">Siêu cẩn thận</span>
+                <span className="text-sm font-normal bg-orange-100 text-orange-700 px-2 py-0.5 rounded border border-orange-200">Chống đoán mò</span>
+              </h1>
+              <p className="text-gray-500 text-sm mt-1">Đọc kỹ từng ký tự SGK - Sẽ từ chối giải và hỏi lại nếu ảnh mờ/nhiễu</p>
+            </div>
+          </div>
+        </header>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          
+          <div className="bg-white rounded-2xl shadow-sm p-6 border border-gray-100 flex flex-col h-[850px]">
+            <h2 className="text-lg font-semibold text-gray-700 mb-4 flex items-center justify-between">
+              <span className="flex items-center">
+                <FileText className="w-5 h-5 mr-2 text-gray-400" />
+                1. Tải lên tài liệu ({filesData.length} trang)
+              </span>
+              {filesData.length > 0 && (
+                <button onClick={() => fileInputRef.current.click()} className="text-sm text-emerald-600 font-medium flex items-center hover:bg-emerald-50 px-3 py-1 rounded-lg">
+                  <Plus className="w-4 h-4 mr-1" /> Thêm trang
+                </button>
+              )}
+            </h2>
+            
+            <input 
+              type="file" 
+              multiple 
+              accept="image/*, application/pdf" 
+              className="hidden" 
+              ref={fileInputRef}
+              onChange={handleFileUpload}
+            />
+
+            {filesData.length === 0 ? (
+              <div 
+                onClick={() => fileInputRef.current.click()}
+                className="border-2 border-dashed border-gray-300 rounded-xl p-10 flex flex-col items-center justify-center cursor-pointer hover:border-emerald-400 hover:bg-emerald-50 transition-colors flex-grow"
+              >
+                <Upload className="w-12 h-12 text-gray-400 mb-4" />
+                <p className="text-gray-600 font-medium text-center">Click hoặc Kéo thả nhiều ảnh/file vào đây</p>
+                <p className="text-gray-400 text-sm mt-2 text-center">Bôi đen nhiều ảnh cùng lúc để tải lên</p>
+              </div>
+            ) : (
+              <div className="flex flex-col flex-grow h-full">
+                
+                <div className="flex-grow overflow-y-auto bg-gray-50 rounded-xl border border-gray-200 p-4 mb-4">
+                  <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+                    {filesData.map((file, index) => (
+                      <div key={file.id} className="relative group rounded-lg overflow-hidden border border-gray-200 bg-white shadow-sm hover:shadow-md transition-all">
+                        <div className="absolute top-1 left-1 bg-black/60 text-white text-xs px-2 py-1 rounded-md z-10">
+                          Trang {index + 1}
+                        </div>
+                        <button 
+                          onClick={() => removeFile(file.id)}
+                          className="absolute top-1 right-1 bg-red-500 text-white p-1 rounded-full opacity-0 group-hover:opacity-100 transition-opacity z-10"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                        
+                        {file.type === 'application/pdf' ? (
+                          <div className="h-32 flex flex-col items-center justify-center bg-red-50">
+                            <FileText className="w-8 h-8 text-red-400 mb-2" />
+                            <span className="text-xs text-gray-600 truncate w-full text-center px-2">{file.name}</span>
+                          </div>
+                        ) : (
+                          <img 
+                            src={file.previewUrl} 
+                            alt={`Preview ${index}`} 
+                            className="w-full h-32 object-cover object-top"
+                          />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                
+                <div className="flex justify-between mt-auto shrink-0">
+                  <button 
+                    onClick={clearAll}
+                    className="px-4 py-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors font-medium text-sm flex items-center"
+                    disabled={isAnalyzing}
+                  >
+                    <RefreshCw className="w-4 h-4 mr-2" />
+                    Xóa tất cả
+                  </button>
+                  <button 
+                    onClick={analyzeTestPaper}
+                    disabled={isAnalyzing || filesData.length === 0}
+                    className={`px-6 py-2 rounded-lg font-medium text-sm flex items-center transition-all shadow-sm
+                      ${isAnalyzing 
+                        ? 'bg-emerald-400 text-white cursor-not-allowed' 
+                        : 'bg-emerald-600 text-white hover:bg-emerald-700 hover:shadow-md'}`}
+                  >
+                    {isAnalyzing ? (
+                      <>
+                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                        Đang săm soi từng chữ...
+                      </>
+                    ) : (
+                      <>
+                        <ShieldCheck className="w-4 h-4 mr-2" />
+                        Kiểm duyệt nghiêm ngặt
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div className="mt-4 p-4 bg-red-50 border border-red-200 rounded-xl flex items-start text-red-700 shrink-0">
+                <AlertCircle className="w-5 h-5 mr-3 flex-shrink-0 mt-0.5" />
+                <p className="text-sm">{error}</p>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-2xl shadow-sm p-6 border border-gray-100 flex flex-col h-[850px]">
+            <div className="flex items-center justify-between mb-4 shrink-0">
+              <h2 className="text-lg font-semibold text-gray-700 flex items-center">
+                <CheckCircle2 className="w-5 h-5 mr-2 text-emerald-500" />
+                2. Phản biện & Kết quả giải
+              </h2>
+              {analysisResult && (
+                <button
+                  onClick={exportToWord}
+                  className="px-4 py-2 bg-emerald-600 text-white rounded-lg font-medium text-sm flex items-center hover:bg-emerald-700 transition-colors shadow-sm"
+                >
+                  <FileDown className="w-4 h-4 mr-2" />
+                  Xuất Báo Cáo
+                </button>
+              )}
+            </div>
+            
+            <div className="flex-grow bg-gray-50 rounded-xl border border-gray-200 p-4 overflow-y-auto relative">
+              {isAnalyzing ? (
+                <div className="h-full flex flex-col items-center justify-center space-y-4 text-gray-500">
+                  <div className="relative">
+                    <Loader2 className="w-12 h-12 animate-spin text-emerald-500" />
+                    <Eye className="w-5 h-5 text-orange-500 absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2" />
+                  </div>
+                  <p className="animate-pulse font-medium text-emerald-700">Đang đọc cẩn thận từng dữ kiện...</p>
+                  <p className="text-xs text-gray-400 text-center max-w-sm mt-2">
+                    Nếu AI phát hiện ảnh bị mờ hoặc không chắc chắn về một dấu/số nào đó, nó sẽ dừng lại để hỏi thầy xác minh chứ không được phép đoán bừa.
+                  </p>
+                </div>
+              ) : analysisResult ? (
+                <div className="space-y-6">
+                  
+                  <div className="bg-white p-5 rounded-xl border border-emerald-200 shadow-sm">
+                    <div className="flex items-center space-x-3 mb-3 border-b border-gray-100 pb-3">
+                      <span className="bg-emerald-100 text-emerald-800 text-sm font-bold px-3 py-1 rounded-full">
+                        Môn: {analysisResult.detected_subject}
+                      </span>
+                      <span className="bg-blue-100 text-blue-800 text-sm font-bold px-3 py-1 rounded-full">
+                        Cấp: {analysisResult.detected_grade}
+                      </span>
+                    </div>
+                    <h3 className="font-bold text-gray-800 mb-2 flex items-center">
+                      <GraduationCap className="w-5 h-5 mr-2 text-emerald-600" />
+                      Nhận xét & Tư vấn từ chuyên gia:
+                    </h3>
+                    <div className="text-gray-700 text-sm leading-relaxed bg-emerald-50/50 p-4 rounded-lg border border-emerald-100">
+                      <FormattedRenderer content={analysisResult.overall_evaluation} />
+                    </div>
+                  </div>
+
+                  <div className="bg-white rounded-lg shadow-sm border border-gray-200 overflow-hidden">
+                    <div className="px-4 py-3 bg-gray-100 border-b border-gray-200 flex items-center">
+                      <Table className="w-5 h-5 mr-2 text-gray-600" />
+                      <h3 className="font-semibold text-gray-700">Bảng Tổng Hợp Kèm Cảnh Báo</h3>
+                    </div>
+                    <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-gray-200">
+                      <thead className="bg-gray-50">
+                        <tr>
+                          <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-16">Câu</th>
+                          <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-24">Đáp án</th>
+                          <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Phản biện / Yêu cầu xác minh</th>
+                        </tr>
+                      </thead>
+                      <tbody className="bg-white divide-y divide-gray-200">
+                        {analysisResult.questions.map((item, index) => {
+                          const isWarning = item.warning && item.warning.trim() !== "";
+                          const isUnclear = isWarning && item.warning.includes('CHƯA RÕ');
+                          
+                          let rowClass = "";
+                          let textClass = "text-gray-500";
+                          let icon = null;
+
+                          if (isUnclear) {
+                            rowClass = "bg-orange-50/70";
+                            textClass = "text-orange-700 font-medium";
+                            icon = <Eye className="w-4 h-4 mr-1.5 mt-0.5 flex-shrink-0" />;
+                          } else if (isWarning) {
+                            rowClass = "bg-red-50/70";
+                            textClass = "text-red-700 font-medium";
+                            icon = <FileWarning className="w-4 h-4 mr-1.5 mt-0.5 flex-shrink-0" />;
+                          }
+
+                          return (
+                            <tr key={index} className={rowClass}>
+                              <td className="px-4 py-3 whitespace-nowrap text-sm font-medium text-gray-900">{item.question_number}</td>
+                              <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-900 font-bold">{item.final_answer}</td>
+                              <td className={`px-4 py-3 text-sm ${textClass}`}>
+                                {isWarning ? (
+                                  <div className="flex items-start">
+                                    {icon}
+                                    <span>{item.warning}</span>
+                                  </div>
+                                ) : (
+                                  "-"
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                    </div>
+                  </div>
+                  
+                  <div>
+                    <h3 className="font-semibold text-gray-700 mb-4 px-2">Lời Giải Chi Tiết Của Từng Câu:</h3>
+                    <div className="space-y-6">
+                      {analysisResult.questions.map((item, index) => {
+                        const isWarning = item.warning && item.warning.trim() !== "";
+                        const isUnclear = isWarning && item.warning.includes('CHƯA RÕ');
+                        
+                        let borderColor = "border-gray-200 shadow-sm";
+                        let titleColor = "text-emerald-700";
+                        let icon = null;
+                        
+                        if (isUnclear) {
+                          borderColor = "border-orange-300 shadow-orange-100 bg-orange-50/30";
+                          titleColor = "text-orange-700";
+                          icon = <Eye className="w-5 h-5 mr-2 inline" />;
+                        } else if (isWarning) {
+                          borderColor = "border-red-300 shadow-red-100";
+                          titleColor = "text-red-700";
+                          icon = <AlertCircle className="w-5 h-5 mr-2 inline" />;
+                        }
+
+                        return (
+                          <div key={index} className={`bg-white p-5 rounded-xl border ${borderColor}`}>
+                            <h4 className={`font-bold text-lg mb-3 flex items-center ${titleColor}`}>
+                              {icon}
+                              {item.question_number}
+                            </h4>
+                            {!isUnclear && (
+                              <div className="bg-gray-50 p-3 rounded-lg border border-gray-100 mb-3 text-sm text-gray-600 italic">
+                                * Đã áp dụng quy trình kiểm tra điều kiện xác định.
+                              </div>
+                            )}
+                            <FormattedRenderer content={item.solution_details} />
+                            {!isUnclear && (
+                              <div className={`mt-4 pt-3 border-t flex justify-between items-center ${isWarning ? 'border-red-200' : 'border-gray-100'}`}>
+                                <span className="font-bold text-gray-700">Đáp án chốt: <span className="text-emerald-600 text-lg ml-2">{item.final_answer}</span></span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="h-full flex flex-col items-center justify-center text-gray-400 text-center px-8">
+                  <ShieldCheck className="w-16 h-16 mb-4 opacity-20 text-red-500" />
+                  <h3 className="text-lg font-medium text-gray-500 mb-2">Chế độ giải nghiêm ngặt đã kích hoạt</h3>
+                  <p className="text-sm mb-4">Ở chế độ này, AI sẽ không "đoán mò" hay làm tắt bước.</p>
+                  <div className="bg-white p-4 rounded-xl border border-gray-200 text-left text-sm space-y-2 shadow-sm w-full max-w-sm">
+                    <p className="font-medium text-gray-700 flex items-center"><CheckCircle2 className="w-4 h-4 text-emerald-500 mr-2"/> Bắt buộc tìm ĐKXĐ trước tiên.</p>
+                    <p className="font-medium text-gray-700 flex items-center"><CheckCircle2 className="w-4 h-4 text-emerald-500 mr-2"/> Đối chiếu nghiệm trước khi chốt.</p>
+                    <p className="font-medium text-orange-600 flex items-center"><Eye className="w-4 h-4 text-orange-500 mr-2"/> <strong className="mr-1">Hỏi lại ngay</strong> nếu thấy ảnh bị mờ/nhiễu.</p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  );
+}
